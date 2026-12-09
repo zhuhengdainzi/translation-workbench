@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+verification/
+配置/
+settings.json
+构建/
+Translator/
+*.pdf
+*.zip

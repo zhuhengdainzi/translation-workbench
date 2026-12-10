@@ -7,6 +7,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
+from model_store import ensure_model
 from translation_config import check_cancel
 
 
@@ -50,11 +51,8 @@ def sentences(text):
 
 
 @lru_cache(maxsize=1)
-def load_model(resources):
-    model = resources / 'en-zh'
+def load_model(resources, model):
     site = resources / 'site'
-    if not (model / 'model' / 'model.bin').is_file() or not site.is_dir():
-        raise ValueError('缺少本地英译中模型或运行组件。请完整解压本地版便携包后再打开软件。')
     if str(site) not in sys.path:
         sys.path.insert(0, str(site))
     try:
@@ -155,8 +153,11 @@ class LocalTranslator:
 
     def translate_many(self, texts, cancel, progress):
         check_cancel(cancel)
-        progress('正在加载本地英译中模型', 13)
-        tokenizer, translator, target = load_model(self.resources)
+        if not (self.resources / 'site').is_dir():
+            raise ValueError('缺少本地翻译运行组件。请完整解压 Windows 便携包后再打开软件。')
+        model = ensure_model(self.resources, cancel, progress)
+        progress('正在加载本地英译中模型', 25)
+        tokenizer, translator, target = load_model(self.resources, model)
         output = [''] * len(texts)
         for offset in range(0, len(texts), 12):
             check_cancel(cancel)
@@ -175,6 +176,6 @@ class LocalTranslator:
                 if not output[offset + index]:
                     raise ValueError(f'本地模型未能翻译第 {offset + index + 1} 个文本单元。')
             done = min(offset + len(batch), len(texts))
-            progress(f'本地翻译  {done} / {len(texts)} 个文本单元', 13 + 74 * done / len(texts))
+            progress(f'本地翻译  {done} / {len(texts)} 个文本单元', 25 + 62 * done / len(texts))
         check_cancel(cancel)
         return output

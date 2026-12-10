@@ -1,72 +1,101 @@
 """Fetch the public Argos model in verified byte ranges for the offline build."""
 
 import hashlib
-import re
 import shutil
 import sys
-import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Event
+from tempfile import TemporaryDirectory
 
-from package import MODEL_SHA256, MODEL_URL
+from model_store import MODEL_BYTES, MODEL_SHA256, MODEL_URL
+from translation_config import check_cancel
 
 
-def fetch(destination):
-    with urllib.request.urlopen(urllib.request.Request(
-        MODEL_URL, headers={'Range': 'bytes=0-0', 'Accept-Encoding': 'identity'},
-    ), timeout=20) as response:
-        content_range = response.headers.get('Content-Range', '')
-        match = re.fullmatch(r'bytes 0-0/(\d+)', content_range)
-        if not match:
-            raise RuntimeError(f'Model server did not honor byte ranges ({response.status}).')
-        total = int(match.group(1))
-    print(f'Downloading and verifying {total:,} bytes of public model data.', flush=True)
+def fetch(destination, cancel=None, progress=None):
+    import ssl
+
+    import certifi
+
+    cancel = cancel if cancel is not None else Event()
+    progress = progress or (lambda *_: None)
+    context = ssl.create_default_context(cafile=certifi.where())
+    check_cancel(cancel)
+    with TemporaryDirectory(prefix='.model-parts-', dir=destination.parent) as work:
+        temporary = Path(work)
+        assembled = temporary / 'assembled.argosmodel'
+        request = urllib.request.Request(MODEL_URL, headers={'Range': 'bytes=0-0', 'Accept-Encoding': 'identity'})
+        with urllib.request.urlopen(request, timeout=15, context=context) as response:
+            if response.status == 200:
+                written = 0
+                with assembled.open('wb') as output:
+                    while data := response.read(256 * 1024):
+                        check_cancel(cancel)
+                        written += len(data)
+                        if written > MODEL_BYTES:
+                            raise RuntimeError('Unexpected model size.')
+                        output.write(data)
+                        progress(written, MODEL_BYTES)
+            else:
+                if (response.status != 206
+                        or response.headers.get('Content-Range') != f'bytes 0-0/{MODEL_BYTES}'):
+                    raise RuntimeError('Unexpected model range.')
+        if not assembled.exists():
+            fetch_ranges(temporary, assembled, context, cancel, progress)
+        check_cancel(cancel)
+        with assembled.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != MODEL_SHA256:
+                raise RuntimeError('Downloaded Argos archive did not match the published SHA-256.')
+        assembled.replace(destination)
+
+
+def fetch_ranges(temporary, assembled, context, cancel, progress):
+    total = MODEL_BYTES
     span = 4 * 1024 * 1024
-    temporary = destination.parent / 'model-range-cache'
-    temporary.mkdir(exist_ok=True)
 
     def segment(first):
         last = min(first + span, total) - 1
         range_value = f'bytes={first}-{last}'
         output = temporary / str(first)
         expected = last - first + 1
-        if output.is_file() and output.stat().st_size == expected:
-            return output
-        pending = output.with_suffix('.partial')
         for attempt in range(4):
+            check_cancel(cancel)
             try:
                 request = urllib.request.Request(
                     f'{MODEL_URL}?range={first}-{last}',
                     headers={'Range': range_value, 'Accept-Encoding': 'identity'},
                 )
-                with urllib.request.urlopen(request, timeout=45) as response, pending.open('wb') as stream:
+                with urllib.request.urlopen(request, timeout=15, context=context) as response, output.open('wb') as stream:
                     if response.headers.get('Content-Range') != f'bytes {first}-{last}/{total}':
                         raise RuntimeError(f'Model server returned the wrong range for {range_value}.')
-                    shutil.copyfileobj(response, stream)
-                if pending.stat().st_size != expected:
+                    remaining = expected
+                    while remaining and (chunk := response.read(min(remaining, 256 * 1024))):
+                        check_cancel(cancel)
+                        stream.write(chunk)
+                        remaining -= len(chunk)
+                if remaining:
                     raise RuntimeError(f'Model segment was truncated for {range_value}.')
-                pending.replace(output)
-                print(f'Verified length of segment at {first:,}.', flush=True)
                 return output
             except (OSError, RuntimeError):
                 if attempt == 3:
                     raise
-                time.sleep(attempt + 1)
+                cancel.wait(attempt + 1)
 
+    downloaded = 0
     with ThreadPoolExecutor(max_workers=10) as pool:
-        parts = list(pool.map(segment, range(0, total, span)))
-    assembled = temporary / 'assembled.argosmodel'
+        futures = [pool.submit(segment, first) for first in range(0, total, span)]
+        for future in as_completed(futures):
+            downloaded += future.result().stat().st_size
+            progress(downloaded, total)
     with assembled.open('wb') as target:
-        for path in parts:
-            with path.open('rb') as source:
+        for future in futures:
+            check_cancel(cancel)
+            with future.result().open('rb') as source:
                 shutil.copyfileobj(source, target)
-    with assembled.open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != MODEL_SHA256:
-            raise RuntimeError('Downloaded Argos archive did not match the published SHA-256.')
-    assembled.replace(destination)
-    print(f'Verified local model: {destination}', flush=True)
 
 
 if __name__ == '__main__':
-    fetch(Path(sys.argv[1]))
+    destination = Path(sys.argv[1])
+    fetch(destination, progress=lambda done, total: print(f'{done:,} / {total:,} bytes', flush=True))
+    print(f'Verified local model: {destination}', flush=True)

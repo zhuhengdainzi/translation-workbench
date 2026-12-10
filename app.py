@@ -9,6 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 from app_version import APP_VERSION
 from glossary import GENERAL, GLOSSARIES, apply_glossary, glossary_entries, source_term
 from local_engine import LOCAL_MODEL, LOCAL_PROVIDER, OFFLINE_RESOURCES, LocalTranslator
+from model_store import MODEL_CACHE
 from model_updates import current_model_version, download_url, latest_model_release, version_key
 from settings import Settings, WORK_FOLDER
 from translation_config import Cancelled, DEEPL_PROVIDER, PROVIDERS, check_cancel, normalize_api_key
@@ -183,7 +184,7 @@ class TranslatorApp:
         self.result = None
         self.preview = None
         self.pending_paste = False
-        self.installed_model = current_model_version(OFFLINE_RESOURCES)
+        self.installed_model = current_model_version(OFFLINE_RESOURCES) or current_model_version(MODEL_CACHE)
         self.latest_model = None
         self.checking_model = False
         self.manual_model_check = False
@@ -534,7 +535,7 @@ class TranslatorApp:
 
     def startup_model_check(self):
         self.startup_check_alarm = None
-        if not self.checking_model and self.latest_model is None:
+        if self.installed_model and not self.checking_model and self.latest_model is None:
             self.check_model_updates()
 
     def fetch_model_update(self):
@@ -942,6 +943,7 @@ class TranslatorApp:
             else:
                 self.worker = None
                 self.work_state(False)
+                self.installed_model = current_model_version(OFFLINE_RESOURCES) or current_model_version(MODEL_CACHE)
                 if event == 'done':
                     self.result, incomplete, engine = value
                     self.progress.set(100)

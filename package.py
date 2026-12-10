@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 
 from app_version import APP_VERSION
+from model_store import MODEL_SHA256, MODEL_URL, extract_model
 
 
 HERE = Path(__file__).parent.resolve()
@@ -22,8 +23,6 @@ DEPENDENCIES = {
     'pdfminer_six', 'pdfplumber', 'PIL', 'pillow', 'pycparser', 'pypdf', 'pypdfium2',
     'pypdfium2_cfg', 'pypdfium2_raw', 'reportlab', 'typing_extensions',
 }
-MODEL_SHA256 = '433e7c4f034d87fbe2353161e05f18646d7999452f801a4e1f0378522b9850ab'
-MODEL_URL = 'https://data.argosopentech.com/argospm/v1/translate-en_zh-1_9.argosmodel'
 
 
 def ignored_std(parent, names):
@@ -51,9 +50,11 @@ def stage():
     app = BUNDLE / 'app'
     app.mkdir(exist_ok=True)
     for name in ('app.py', 'translate.py', 'settings.py', 'positioned.py', 'local_engine.py', 'model_updates.py',
-                 'glossary.py', 'translation_config.py', 'app_version.py'):
+                 'glossary.py', 'translation_config.py', 'app_version.py', 'model_store.py', 'fetch_model.py'):
         shutil.copy2(HERE / name, app / name)
     shutil.copy2(HERE / '使用说明.txt', BUNDLE / '使用说明.txt')
+    if (HERE / 'LICENSE').is_file():
+        shutil.copy2(HERE / 'LICENSE', BUNDLE / 'LICENSE')
     launcher = BUNDLE / '译文工作台.exe'
     csc = Path('C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe')
     subprocess.run([
@@ -62,7 +63,7 @@ def stage():
     ], check=True)
 
 
-def stage_offline():
+def stage_offline(include_model=True):
     site = OFFLINE / 'site'
     site.mkdir(parents=True, exist_ok=True)
     if not all((site / name).is_dir() for name in ('ctranslate2-4.9.2.dist-info', 'sentencepiece-0.2.1.dist-info', 'numpy', 'yaml')):
@@ -71,29 +72,12 @@ def stage_offline():
             '--no-index', '--no-compile', '--find-links', str(WHEELHOUSE), '--target', str(site),
             'ctranslate2==4.9.2', 'sentencepiece==0.2.1',
         ], check=True)
-    archives = sorted(WHEELHOUSE.glob('*.argosmodel'))
-    model_package = next((path for path in archives if file_sha256(path) == MODEL_SHA256), None)
-    if model_package is None:
-        raise ValueError(f'No verified Argos package found under {WHEELHOUSE}. Expected {MODEL_URL}.')
-    destination = OFFLINE / 'en-zh'
-    with zipfile.ZipFile(model_package) as archive:
-        for item in archive.infolist():
-            path = Path(item.filename)
-            parts = path.parts
-            if item.is_dir() or len(parts) < 2 or any(part in ('..', '.', '') for part in parts):
-                continue
-            relative = Path(*parts[1:])
-            if not (len(relative.parts) == 2 and relative.parts[0] == 'model'
-                    or len(relative.parts) == 1 and relative.name.lower() in (
-                        'metadata.json', 'sentencepiece.model', 'readme.md', 'readme.txt', 'license', 'license.txt')):
-                continue
-            target = destination / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(item) as source, target.open('wb') as output:
-                shutil.copyfileobj(source, output)
-    required = ('metadata.json', 'sentencepiece.model', 'model/model.bin')
-    if not all((destination / path).is_file() for path in required):
-        raise ValueError('Argos package is missing model or tokenizer files.')
+    if include_model:
+        archives = sorted(WHEELHOUSE.glob('*.argosmodel'))
+        model_package = next((path for path in archives if file_sha256(path) == MODEL_SHA256), None)
+        if model_package is None:
+            raise ValueError(f'No verified Argos package found under {WHEELHOUSE}. Expected {MODEL_URL}.')
+        extract_model(model_package, OFFLINE / 'en-zh')
     notices = (
         'Local English → Simplified Chinese model: Argos translate-en_zh 1.9.\n'
         f'Model distribution: {MODEL_URL}\nModel package SHA-256: {MODEL_SHA256}\n'
@@ -122,11 +106,12 @@ def release_version(previous, fingerprint, initial):
     return f'{major}.{minor}.{patch+1}'
 
 
-def archive():
-    destination = ROOT / '译文工作台_Windows便携版_本地翻译版.zip'
+def archive(lightweight=False):
+    destination = ROOT / ('译文工作台_Windows便携版_按需下载模型.zip' if lightweight
+                          else '译文工作台_Windows便携版_本地翻译版.zip')
     release_record = STAGE / '软件发布记录.json'
     files = [path for path in (BUNDLE / 'app').glob('*.py') if path.name != 'app_version.py']
-    files.extend(BUNDLE / name for name in ('译文工作台.exe', '使用说明.txt', 'offline/en-zh/metadata.json'))
+    files.extend(BUNDLE / name for name in ('译文工作台.exe', '使用说明.txt'))
     digest = hashlib.sha256()
     for path in sorted(files):
         digest.update(path.relative_to(BUNDLE).as_posix().encode('utf-8'))
@@ -139,6 +124,8 @@ def archive():
     temporary = STAGE / 'package.tmp'
     with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as target:
         for path in sorted(BUNDLE.rglob('*')):
+            if lightweight and (OFFLINE / 'en-zh') in path.parents:
+                continue
             if path.is_file() and '__pycache__' not in path.parts:
                 target.write(path, path.relative_to(STAGE))
     temporary.replace(destination)
@@ -150,7 +137,8 @@ def archive():
 
 
 if __name__ == '__main__':
+    lightweight = '--lightweight' in sys.argv
     stage()
-    stage_offline()
+    stage_offline(include_model=not lightweight)
     if '--stage-only' not in sys.argv:
-        archive()
+        archive(lightweight=lightweight)
